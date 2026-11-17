@@ -42,7 +42,7 @@ env_msgm_310/
 
 data/
 datasets/
-*.npy
+# *.npy
 *.npz
 *.h5
 *.hdf5
