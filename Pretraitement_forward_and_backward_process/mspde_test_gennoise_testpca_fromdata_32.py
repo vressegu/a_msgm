@@ -322,137 +322,10 @@ class MSPDE:
         return u_f, v_f
 
      
-    # def _check_divergence(self, label=""):
-    #     """
-    #     Vérifie div=0 analytiquement — pas via np.gradient qui introduit
-    #     des erreurs numériques O(dx²).
-    #     """
-    #     X, Y  = self._get_physical_grid()
-    #     t_val = self.t.cpu().numpy() if isinstance(self.t, torch.Tensor) else float(self.t)
-    #     L     = self.L
-    #     eps   = self.dg_eps
-    #     omega = self.dg_omega
-
-    #     xn = X / L
-    #     yn = Y / L
-    #     x2 = 2.0 * xn
-
-    #     a_t    = eps * np.sin(omega * t_val)
-    #     b_t    = 1.0 - 2.0 * eps * np.sin(omega * t_val)
-    #     f      = a_t * x2**2 + b_t * x2
-    #     df_dxn = (2.0 * a_t * x2 + b_t) * 2.0
-    #     A      = self.a0.cpu().numpy() / np.pi
-
-    #     # Dérivées analytiques exactes
-    #     dudx = -(np.pi**2 / L**2) * A * np.cos(np.pi * f) * df_dxn * np.cos(np.pi * yn)
-    #     dvdy = +(np.pi**2 / L**2) * A * np.cos(np.pi * f) * df_dxn * np.cos(np.pi * yn)
-
-    #     div = dudx + dvdy  # = 0 exactement par construction
-    #     print(f"[div analytique {label}] max|∇·u| = {np.abs(div).max():.2e}")  # → 0.00e+00
   
-    def _check_divergence(self, label=""):
-        """Vérifie ∇·u ≈ 0 (debug)."""
-        X, Y   = self._get_physical_grid()
-        t_val  = self.t.cpu().numpy() if isinstance(self.t, torch.Tensor) else float(self.t)
-        u, v   = self.double_gyre_velocity(X, Y, t_val)
-        dx, dy = self.dx.cpu().numpy(), self.dy.cpu().numpy()
-        div    = np.gradient(u, dx, axis=1) + np.gradient(v, dy, axis=0)
-        print(f"[div check {label}] max|∇·u| = {np.abs(div).max():.2e}")
-    def _check_divergence_discrete(self, label=""):
-        """
-        Vérifie la divergence DISCRETE sur la grille staggerée —
-        c'est ce qu'Arakawa utilise réellement.
-        """
-        t_val    = self.t.cpu().numpy() if isinstance(self.t, torch.Tensor) else float(self.t)
-        u_f, v_f = self._double_gyre_from_streamfunc(t_val)
+  
 
-        # u_f : (1,1,ny,nx-1)  — faces verticales
-        # v_f : (1,1,ny-1,nx)  — faces horizontales
-        u = u_f.squeeze().cpu().numpy()   # (ny, nx-1)
-        v = v_f.squeeze().cpu().numpy()   # (ny-1, nx)
-
-        # Divergence discrète : différences finies sur la grille staggerée
-        # Sur les cellules intérieures (ny-1) x (nx-1)
-        div_discrete = (u[1:, :] - u[:-1, :]) + (v[:, 1:] - v[:, :-1])
-
-        print(f"[div discrete {label}] max|div| = {np.abs(div_discrete).max():.2e}")
-        print(f"[div discrete {label}] mean|div|= {np.abs(div_discrete).mean():.2e}")
-
-
-
-        self.a_norm = self._init_a_norm()
-        print(f"[a_norm] a_norm = {self.a_norm:.4e} m²/s²")
-        stream_f    = self.stream_f * torch.sqrt(self.a0 / self.a_norm)
-        u_noise, v_noise = compute_velocity(stream_f, self.dx, self.dy)
-
-
-        # u_f, v_f = self._double_gyre_from_streamfunc(t_val)
-
-        # u_f : (1,1,ny,nx-1)  — faces verticales
-        # v_f : (1,1,ny-1,nx)  — faces horizontales
-        u = u_noise.squeeze().cpu().numpy()   # (ny, nx-1)
-        v = v_noise.squeeze().cpu().numpy()   # (ny-1, nx)
-
-        # Divergence discrète : différences finies sur la grille staggerée
-        # Sur les cellules intérieures (ny-1) x (nx-1)
-        div_discrete = (u[1:, :] - u[:-1, :]) + (v[:, 1:] - v[:, :-1])
-
-        print(f"[noise div discrete {label}] max|div| = {np.abs(div_discrete).max():.2e}")
-        print(f"[noise div discrete {label}] mean|div|= {np.abs(div_discrete).mean():.2e}")
-
-        # max|div_discrete| ~ 1e-10  → ✅ parfait, rien à faire
-        # max|div_discrete| ~ 1e-3   → ⚠️  acceptable pour transport passif
-        # max|div_discrete| ~ 1e+0   → ❌  problème, le traceur va diverger
-
-    # =========================================================================
-    # Forçage isotrope (Kraichnan)
-    # =========================================================================
-
-    def forcage_init(self, t):
-        """Initialise le forçage spectral aléatoire avec translation oscillante."""
-        nx, ny = self.nx_grid, self.ny_grid
-        dx     = self.dx.cpu().numpy()
-
-        # Translation oscillante
-        cx, cy = self._c_t(t)
-
-        k       = np.fft.fftfreq(nx, d=dx / (2 * np.pi))
-        kx, ky  = np.meshgrid(k, k, indexing='ij')
-        k2      = kx**2 + ky**2
-        k_mag   = np.sqrt(k2)
-
-        # Masque spectral
-        k_min, self.k_max = 0, 2000
-        forcing_mask      = (k_mag >= k_min) & (k_mag <= self.k_max)
-
-        # Phase de translation
-        phase_shift = np.exp(-1j * (kx * cx + ky * cy))
-
-        # Bruit complexe + masque + phase
-        np.random.seed(42)
-        fx_hat = ((np.random.randn(nx, nx) + 1j * np.random.randn(ny, ny))
-                  * forcing_mask * phase_shift)
-
-        # Normalisation énergie
-        energy = np.sum(np.abs(fx_hat)**2)
-        fx_hat *= np.sqrt(1.0 / (energy + 1e-10))
-
-        fx = np.fft.ifft2(fx_hat).real
-
-        # Mise à l'échelle vers E_target
-        E_current = np.mean(fx**2)
-        E_target  = self.a0.cpu().numpy()**2   # ← cohérent avec a0 = 5e-2 m/s
-        fx        *= np.sqrt(E_target / (E_current + 1e-16))
-
-        self.tau_pfx = (torch.as_tensor(fx, dtype=torch.float64, device=self.device)
-                        .unsqueeze(0).unsqueeze(0))
-
-    def _c_t(self, t):
-        """Translation oscillante pour le forçage."""
-        a, omega = 5.0, 500000.0
-        if isinstance(t, torch.Tensor):
-            t = t.cpu().numpy()
-        return a * np.sin(omega * t), a * np.cos(omega * t)
+ 
 
     # =========================================================================
     # Bruit wavelet (champ stochastique)
@@ -509,6 +382,7 @@ class MSPDE:
         self.q_over_f0  = q_over_f000[0:3000, 0, :, :].unsqueeze(1).clone()
         self.q_over_f00 = F.pad(self.q_over_f0, pad=(1, 1, 1, 1), mode='circular')
         print(f"Loaded data from {self.data_file} with shape {self.q_over_f0.shape}")
+
     # def save_data(self, filename):
     #     arr = self.q_over_f0[0][0].cpu().numpy()
     #     np.save(self.folder_U + filename, arr)
@@ -573,8 +447,7 @@ class MSPDE:
 
             # --- Double gyre : champ de vitesse physique → tenseurs PyTorch ---
             t_val  = self.t.cpu().numpy() if isinstance(self.t, torch.Tensor) else float(self.t)
-            # u_f, v_f = self._double_gyre_torch(t_val)
-            # u_f, v_f = self._double_gyre_torch(t_val)
+            
             u_f, v_f = self._double_gyre_from_streamfunc(t_val)
 
 
@@ -610,8 +483,8 @@ class MSPDE:
                         plt.close(fig)
 
             # --- Advection par le double gyre ---
-            # print('self.q_over_f00',self.q_over_f00.shape, 'u_f', u_f.shape, 'v_f', v_f.shape)
-            adv_gyre = self.rand_adv(self.q_over_f00, u_f / self.dx, v_f / self.dy)
+           
+            adv_gyre = - self.rand_adv(self.q_over_f00, u_f / self.dx, v_f / self.dy)
 
             if self.advec_F_sto:
                 return dt_q + adv_gyre
@@ -715,69 +588,6 @@ class MSPDE:
     # Boucle principale
     # =========================================================================
 
-    # def run(self):
-    #     self.t =   0.0
-    #     self.forcage_init(0)
-
-    #     n_steps  = 10000 
-    #     self.iter = 150
-    #     # self.folder_U, self.folder_V, self.folder_spec_UV, self.chemin_new_dossier_energ = \
-    #     #     self._generate_folder(add_diss, folder)
-        
-    #     self.folder_spec_UV = \
-    #         self._generate_folder(add_diss, folder, n_steps)
-
-    #     self.step_0()
-
-    #     # JIT trace des opérateurs (une seule fois)
-    #     self.rand_adv        = torch.jit.trace(arakawa_adv,       (self.q_over_f00, self.u_noise_f, self.v_noise_f))
-    #     self.var_laplacian_h = torch.jit.trace(laplacian_h_nobc,  (self.q_over_f0,))
-
-    #     u_nois, _, u_s, v_nois, _, v_s = self.compute_noises()
-
-    #     nu = compute_nu(u_s, v_s, self.dx, self.dy, self.dt) if add_diss else ''
-
-    #     plot_spec_image(self.advec_F_sto, self.forcage, self.q_over_f0, self.q_0,
-    #                     self.q_over_f00.cpu(), self.q_00.cpu(),
-    #                     u_nois.cpu(), v_nois.cpu(),
-    #                     self.dx.cpu().numpy(), self.dy.cpu().numpy(),
-    #                     0, self.folder_spec_UV, self.alpha, add_diss,self.normalize_data_type)
-
-    #     # Paramètres scheduler
-    #     tau, Alpha, alpha_prime = 5, self.alpha, (11/3 if self.alpha == 1 else 1)
-
-    #     normes = []
- 
- 
-
-        
-    #     for n in range(1, n_steps+1):
-    #         self.t = n * self.dt
-
-    #         if self.schedule:
-    #             self._apply_scheduler(n, tau, Alpha, alpha_prime)
-
-    #         u_nois, u_noise, _, v_nois, v_noise, _ = self.compute_noises()
-
-    #         self.step(n, u_noise / self.dx, v_noise / self.dy, nu)
-
-    #         r_T = torch.linalg.norm(self.q_over_f0.view(self.q_over_f0.shape[0], -1), dim=1)
-    #         normes.append(r_T[0].cpu().numpy())
-
- 
-
-            
-            
-
-    #         if   n  == n_steps :
-    #             plot_spec_image(self.advec_F_sto, self.forcage,
-    #                             self.q_over_f0, self.q_0,
-    #                             self.q_over_f00.cpu(), self.q_00.cpu(),
-    #                             u_nois.cpu(), v_nois.cpu(),
-    #                             self.dx.cpu().numpy(), self.dy.cpu().numpy(),
-    #                             n, self.folder_spec_UV, self.alpha, add_diss,self.normalize_data_type)
-
-    #         del u_nois, v_nois, u_noise, v_noise
  
 
     def run(self):
@@ -802,11 +612,11 @@ class MSPDE:
 
             nu = compute_nu(u_s, v_s, self.dx, self.dy, self.dt) if add_diss else ''
 
-            # plot_spec_image(self.advec_F_sto, self.forcage, self.q_over_f0, self.q_0,
-            #                 self.q_over_f00.cpu(), self.q_00.cpu(),
-            #                 u_nois.cpu(), v_nois.cpu(),
-            #                 self.dx.cpu().numpy(), self.dy.cpu().numpy(),
-            #                 0, self.folder_spec_UV, self.alpha, add_diss,self.normalize_data_type)
+            plot_spec_image(self.advec_F_sto, self.forcage, self.q_over_f0, self.q_0,
+                            self.q_over_f00.cpu(), self.q_00.cpu(),
+                            u_nois.cpu(), v_nois.cpu(),
+                            self.dx.cpu().numpy(), self.dy.cpu().numpy(),
+                            0, self.folder_spec_UV, self.alpha, add_diss,self.normalize_data_type)
 
             # Paramètres scheduler
             tau, Alpha, alpha_prime = 5, self.alpha, (11/3 if self.alpha == 1 else 1)
@@ -892,13 +702,13 @@ class MSPDE:
                 
                 
 
-                # if n % 100 == 0 or n == n_steps - 1:
-                #     plot_spec_image(self.advec_F_sto, self.forcage,
-                #                     self.q_over_f0, self.q_0,
-                #                     self.q_over_f00.cpu(), self.q_00.cpu(),
-                #                     u_nois.cpu(), v_nois.cpu(),
-                #                     self.dx.cpu().numpy(), self.dy.cpu().numpy(),
-                #                     n, self.folder_spec_UV, self.alpha, add_diss,self.normalize_data_type)
+                if n % 100 == 0 or n == n_steps - 1:
+                    plot_spec_image(self.advec_F_sto, self.forcage,
+                                    self.q_over_f0, self.q_0,
+                                    self.q_over_f00.cpu(), self.q_00.cpu(),
+                                    u_nois.cpu(), v_nois.cpu(),
+                                    self.dx.cpu().numpy(), self.dy.cpu().numpy(),
+                                    n, self.folder_spec_UV, self.alpha, add_diss,self.normalize_data_type)
 
                 del u_nois, v_nois, u_noise, v_noise
             # np.save(self.folder_spec_UV + "last_data.npy", self.q_over_f0.cpu().numpy())
